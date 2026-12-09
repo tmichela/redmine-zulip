@@ -24,10 +24,8 @@ $ python3 -m pip install ./redmine-zulip
 ```python
 from redmine_zulip import Publisher
 publisher = Publisher('~/configuration.toml')
-# check rss url for new issues
-publisher.poll()
-# update existing issues
-publisher.track()
+# check rss url for new issues and update existing issues
+publisher.run()
 ```
 
 or from the command line:
@@ -35,6 +33,11 @@ or from the command line:
 ```console
 redmine-zulip-publisher ~/config.toml
 ```
+
+Requests are sent sequentially. The configured channel ID and its topic list are
+looked up at most once per run and cached for both polling and tracking. Successful
+message sends and topic renames update the local cache. Calling `run()` again
+refreshes the cache for the next run.
 
 # Configuration
 

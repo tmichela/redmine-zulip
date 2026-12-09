@@ -1,8 +1,6 @@
 from argparse import ArgumentParser
 from datetime import datetime, timedelta
-from functools import lru_cache
 from html import unescape
-from multiprocessing.dummy import Pool
 from pathlib import Path
 import re
 from threading import Lock
@@ -75,6 +73,8 @@ class Publisher:
 
         self.zulip = zulip.Client(config_file=conf['ZULIP']['bot'])
         self.stream = conf['ZULIP']['stream']
+        self._zulip_stream_id = None
+        self._zulip_topics = None
 
         self.redmine = Redmine(
             conf['REDMINE']['url'],
@@ -96,6 +96,9 @@ class Publisher:
             self.missing_grace_days = float(conf['OPTIONS'].get('missing_grace_days', self.missing_grace_days))
 
     def run(self):
+        # Refresh metadata once per run, sharing it between polling and tracking.
+        self._zulip_stream_id = None
+        self._zulip_topics = None
         self.poll()
         self.track()
         log.info('done.')
@@ -154,10 +157,9 @@ class Publisher:
         For each ticket tracked in our database, publish new messages and attachments
         """
         log.info(f'tracking {len(self.issues)} issues')
-        Pool().map(self._track, [(n, issue) for n, issue in enumerate(self.issues)])
+        for data in enumerate(list(self.issues)):
+            self._track(data)
 
-        # force reloading the list of topics to catch state changes
-        self.zulip_topics.cache_clear()
         for issue in self.issues:
             self.topic_resolution(issue)
 
@@ -545,17 +547,30 @@ class Publisher:
         if reply['result'] == 'error' and reply['code'] == 'RATE_LIMIT_HIT':
             wait_for = float(reply['retry-after']) + 0.1
             sleep(wait_for)
-            self.send(issue, content)
+            return self.send(issue, content)
+
+        if reply['result'] == 'success':
+            self._remember_zulip_topic(topic, reply['id'])
 
         return reply.get('id')
 
-    @lru_cache()
     def zulip_topics(self) -> List[Dict]:
-        """Returns all topics in self.stream
-        """
-        stream = self.zulip.get_stream_id(self.stream)
-        stream = self.zulip.get_stream_topics(stream['stream_id'])
-        return [t for t in stream['topics']]
+        """Return topics in self.stream, fetched lazily once per run."""
+        if self._zulip_stream_id is None:
+            stream = self.zulip.get_stream_id(self.stream)
+            self._zulip_stream_id = stream['stream_id']
+        if self._zulip_topics is None:
+            stream = self.zulip.get_stream_topics(self._zulip_stream_id)
+            self._zulip_topics = [dict(t) for t in stream['topics']]
+        return self._zulip_topics
+
+    def _remember_zulip_topic(self, name, message_id):
+        topics = self.zulip_topics()
+        topic = next((t for t in topics if t['name'] == name), None)
+        if topic is None:
+            topics.append({'name': name, 'max_id': message_id})
+        else:
+            topic['max_id'] = max(topic['max_id'], message_id)
 
     def zulip_topic(self, name):
         return next((t for t in self.zulip_topics() if name.startswith(t['name'][:-3])), None)
@@ -589,13 +604,17 @@ class Publisher:
         return issue
 
     def _rename_topic(self, topic, new_topic):
+        cached_topic = self.zulip_topic(topic)
         res = self.zulip.update_message({
-            'message_id': self.zulip_topic(topic)['max_id'],
+            'message_id': cached_topic['max_id'],
             'topic': new_topic,
             'propagate_mode': 'change_all',
             'send_notification_to_old_thread': False,
             'send_notification_to_new_thread': False,
         })
+        if res['result'] == 'success':
+            self.zulip_topics().remove(cached_topic)
+            self._remember_zulip_topic(new_topic, cached_topic['max_id'])
         log.info(f'moved topic: {topic} -> {new_topic}\n{res}')
 
     def rename_legacy_topic(self, issue):
