@@ -1,8 +1,14 @@
-from datetime import datetime
+from datetime import datetime, timedelta
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import get_ident
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, call, patch
+
+from redminelib import Redmine
+from requests import Response
 
 from redmine_zulip.redmine import Publisher, format_topic, format_topic_legacy
 
@@ -79,6 +85,66 @@ class PublisherRequestTests(unittest.TestCase):
         self.assertEqual(self.publisher.zulip_topics(), [{'name': resolved, 'max_id': 100}])
         self.assert_one_lookup()
 
+    def test_attachment_download_finishes_before_next_issues_lazy_journal_request(self):
+        # Exercise the real client's temporary raw-response engine during downloads.
+        self.publisher.redmine = Redmine('https://redmine.invalid', version='5.0.0')
+        normal_engine = self.publisher.redmine.engine
+        for task_id in (1, 2):
+            self.publisher.issues.insert(self.issue(task_id))
+        download_url = 'https://redmine.invalid/attachments/download/10/picture.png'
+        requests_seen = []
+
+        def request(method, url, **kwargs):
+            include = kwargs['params'].get('include', '')
+            raw = self.publisher.redmine.engine.return_raw_response
+            requests_seen.append((url, include, raw, get_ident()))
+            response = Response()
+            response.status_code = 200
+            response._content_consumed = True
+            if url == download_url:
+                response._content = b'image bytes'
+                return response
+            task_id = int(Path(url).stem)
+            issue = {
+                'id': task_id, 'subject': 'An issue', 'description': '',
+                'status': {'id': 1, 'name': 'New'}, 'attachments': [],
+            }
+            if task_id == 1:
+                issue['attachments'] = [{
+                    'id': 10, 'filename': 'picture.png', 'content_type': 'image/png',
+                    'author': {'id': 1, 'name': 'An author'}, 'content_url': download_url,
+                }]
+            # Omit journals initially to force the same lazy refresh as the traceback.
+            if 'journals' in include:
+                issue['journals'] = [] if task_id == 1 else [{
+                    'id': 22, 'notes': 'An update', 'user': {'id': 1, 'name': 'An author'},
+                }]
+            response._content = json.dumps({'issue': issue}).encode()
+            return response
+
+        with TemporaryDirectory() as directory:
+            def upload(attachment):
+                path = self.publisher.redmine.download(download_url, savepath=directory)
+                self.assertEqual(Path(path).read_bytes(), b'image bytes')
+                self.assertIs(self.publisher.redmine.engine, normal_engine)
+                return {'uri': '/user_uploads/picture.png'}
+
+            with patch('requests.Session.request', side_effect=request), \
+                    patch.object(self.publisher, 'upload_attachment', side_effect=upload):
+                self.publisher.run()
+
+        download_index = next(i for i, r in enumerate(requests_seen) if r[0] == download_url)
+        journal_index = next(i for i, r in enumerate(requests_seen)
+                             if r[0].endswith('/issues/2.json') and 'journals' in r[1])
+        self.assertLess(download_index, journal_index)
+        for url, include, raw, thread in requests_seen:
+            self.assertEqual(raw, url == download_url)
+            self.assertEqual(thread, get_ident())
+        self.assertIs(self.publisher.redmine.engine, normal_engine)
+        self.assertEqual(self.publisher.issues.find_one(task_id=2)['journals'], '[22]')
+        self.assertEqual(self.client.send_message.call_count, 2)
+        self.assert_one_lookup()
+
     def test_run_refreshes_metadata_even_on_same_publisher(self):
         issue = self.issue()
         self.publisher.issues.insert(issue)
@@ -124,6 +190,136 @@ class PublisherRequestTests(unittest.TestCase):
 
         self.assertEqual(self.client.update_message.call_args.args[0]['message_id'], 100)
         self.assertEqual(self.publisher.zulip_topics(), [{'name': 'Destination', 'max_id': 200}])
+        self.assert_one_lookup()
+
+    def test_closed_issue_matches_reported_topic_despite_older_truncation(self):
+        issue = self.issue(
+            246322, status='Closed',
+            subject='Gui slow when accessing to the device HED_EXAMPLE with a longer name',
+        )
+        name = 'Gui slow when accessing to the device HED_EX... - #246322'
+        self.assertNotEqual(name, format_topic(issue)[0])
+        self.client.get_stream_topics.return_value = {'topics': [{'name': name, 'max_id': 648518103}]}
+        self.publisher.issues.insert(issue)
+        self.publisher.redmine.issue.get.return_value = self.ticket(issue)
+
+        self.publisher.run()
+
+        self.client.update_message.assert_called_once()
+        self.assertEqual(self.client.update_message.call_args.args[0]['message_id'], 648518103)
+        self.assertEqual(self.client.update_message.call_args.args[0]['topic'], format_topic(issue)[1])
+        self.assert_one_lookup()
+
+    def test_resolving_similar_titles_uses_complete_issue_id(self):
+        issue = self.issue(246322, status='Closed')
+        neighbor = self.issue(246321)
+        topic, resolved = format_topic(issue)
+        neighbor_topic = format_topic(neighbor)[0]
+        self.client.get_stream_topics.return_value = {'topics': [
+            {'name': neighbor_topic, 'max_id': 1}, {'name': topic, 'max_id': 2},
+        ]}
+
+        self.publisher.topic_resolution(issue)
+
+        self.assertEqual(self.client.update_message.call_args.args[0]['message_id'], 2)
+        self.assertEqual(self.publisher.zulip_topics(), [
+            {'name': neighbor_topic, 'max_id': 1}, {'name': resolved, 'max_id': 2},
+        ])
+        self.assert_one_lookup()
+
+    def test_reopening_issue_matches_topic_by_id_after_subject_change(self):
+        issue = self.issue(246322)
+        self.client.get_stream_topics.return_value = {'topics': [
+            {'name': '✔ Older truncated subject... - #246322', 'max_id': 2},
+        ]}
+
+        self.publisher.topic_resolution(issue)
+
+        self.assertEqual(self.client.update_message.call_args.args[0]['topic'], format_topic(issue)[0])
+        self.assert_one_lookup()
+
+    def test_retiring_closed_issue_resolves_topic_before_deleting_row(self):
+        issue = self.issue(status='Closed')
+        issue['updated'] = datetime.now() - timedelta(days=30)
+        topic, resolved = format_topic(issue)
+        self.client.get_stream_topics.return_value = {'topics': [{'name': topic, 'max_id': 2}]}
+        self.publisher.issues.insert(issue)
+        self.publisher.redmine.issue.get.return_value = self.ticket(issue)
+
+        def rename(request):
+            self.assertIsNotNone(self.publisher.issues.find_one(task_id=issue['task_id']))
+            return {'result': 'success'}
+
+        self.client.update_message.side_effect = rename
+        self.publisher.run()
+
+        self.client.update_message.assert_called_once()
+        self.assertEqual(self.client.update_message.call_args.args[0]['topic'], resolved)
+        self.assertIsNone(self.publisher.issues.find_one(task_id=issue['task_id']))
+        self.assert_one_lookup()
+
+    def test_failed_resolution_keeps_closed_issue_for_retry(self):
+        issue = self.issue(status='Closed')
+        issue['updated'] = datetime.now() - timedelta(days=30)
+        topic = format_topic(issue)[0]
+        self.client.get_stream_topics.return_value = {'topics': [{'name': topic, 'max_id': 2}]}
+        self.publisher.issues.insert(issue)
+        self.publisher.redmine.issue.get.return_value = self.ticket(issue)
+        self.client.update_message.return_value = {'result': 'error', 'msg': 'Temporary failure'}
+
+        self.publisher.run()
+
+        self.client.update_message.assert_called_once()
+        self.assertIsNotNone(self.publisher.issues.find_one(task_id=issue['task_id']))
+        self.assertEqual(self.publisher.zulip_topic_names(), [topic])
+        self.assert_one_lookup()
+
+        self.client.update_message.return_value = {'result': 'success'}
+        self.publisher.run()
+        self.assertEqual(self.client.update_message.call_count, 2)
+        self.assertIsNone(self.publisher.issues.find_one(task_id=issue['task_id']))
+        self.assertEqual(self.publisher.zulip_topic_names(), [format_topic(issue)[1]])
+
+    def test_failed_legacy_rename_keeps_closed_issue_for_retry(self):
+        issue = self.issue(status='Closed')
+        issue['updated'] = datetime.now() - timedelta(days=30)
+        legacy = format_topic_legacy(issue)[0]
+        self.client.get_stream_topics.return_value = {'topics': [{'name': legacy, 'max_id': 2}]}
+        self.publisher.issues.insert(issue)
+        self.publisher.redmine.issue.get.return_value = self.ticket(issue)
+        self.client.update_message.return_value = {'result': 'error', 'msg': 'Temporary failure'}
+
+        self.publisher.run()
+
+        self.client.update_message.assert_called_once()
+        self.assertIsNotNone(self.publisher.issues.find_one(task_id=issue['task_id']))
+        self.assertEqual(self.publisher.zulip_topic_names(), [legacy])
+        self.assert_one_lookup()
+
+    def test_send_uses_existing_resolved_topic_with_older_truncation(self):
+        issue = self.issue(246322, status='Closed')
+        name = '✔ Older truncated subject... - #246322'
+        self.client.get_stream_topics.return_value = {'topics': [{'name': name, 'max_id': 2}]}
+
+        self.publisher.send(issue, 'Update')
+
+        self.assertEqual(self.client.send_message.call_args.args[0]['topic'], name)
+        self.assertEqual(self.publisher.zulip_topics(), [{'name': name, 'max_id': 100}])
+        self.assert_one_lookup()
+
+    def test_subject_change_on_existing_resolved_topic(self):
+        issue = self.issue(246322, status='Closed')
+        topic = format_topic(issue)[1]
+        self.client.get_stream_topics.return_value = {'topics': [{'name': topic, 'max_id': 2}]}
+        self.publisher.issues.insert(issue)
+        self.publisher.redmine.issue.get.return_value = self.ticket(issue, subject='Updated subject')
+
+        self.publisher.run()
+
+        self.assertEqual(
+            self.client.update_message.call_args.args[0]['topic'],
+            format_topic(dict(issue, subject='Updated subject'))[1],
+        )
         self.assert_one_lookup()
 
     def test_failed_writes_do_not_change_cached_topics(self):

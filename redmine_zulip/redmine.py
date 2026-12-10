@@ -160,9 +160,6 @@ class Publisher:
         for data in enumerate(list(self.issues)):
             self._track(data)
 
-        for issue in self.issues:
-            self.topic_resolution(issue)
-
     def _track(self, data):
         n, issue = data
 
@@ -240,7 +237,8 @@ class Publisher:
                 self.issues.update(issue, ['task_id'])
 
         # rename zulip topic if it is still the older formatting
-        self.rename_legacy_topic(issue)
+        if not self.rename_legacy_topic(issue):
+            return
         # rename topic or update description if ticket changed
         self.edit_issue(issue, ticket)
 
@@ -253,6 +251,7 @@ class Publisher:
             traceback.print_exc()
 
         issue = self._update_status(issue, ticket)
+        topic_updated = self.topic_resolution(issue)
 
         # close ticket
         last_update = issue.get('updated')
@@ -281,7 +280,8 @@ class Publisher:
 
         if (
                 ticket.status.name in CLOSED_STATES and
-                (datetime.now() - last_update).days >= self.discard
+                (datetime.now() - last_update).days >= self.discard and
+                topic_updated
         ):
             # ticket is closed, remove from DB
             log.info(f'ticket {ticket.id} closed and inactive for more than '
@@ -528,9 +528,9 @@ class Publisher:
         content: str
             message content to publish, markdown formatted str
         """
-        topic, resolved_topic = format_topic(issue)
-        if resolved_topic in self.zulip_topic_names(unresolved=False):
-            topic = resolved_topic
+        existing_topic = (self._zulip_issue_topic(issue, resolved=True) or
+                          self._zulip_issue_topic(issue, resolved=False))
+        topic = existing_topic['name'] if existing_topic else format_topic(issue)[0]
 
         log.info(f'sending message to: {topic}@{self.stream}')
         reply = self.zulip.send_message({
@@ -573,7 +573,15 @@ class Publisher:
             topic['max_id'] = max(topic['max_id'], message_id)
 
     def zulip_topic(self, name):
-        return next((t for t in self.zulip_topics() if name.startswith(t['name'][:-3])), None)
+        return next((t for t in self.zulip_topics() if name == t['name']), None)
+
+    def _zulip_issue_topic(self, issue, resolved=None):
+        """Find an issue by its full ID, independent of subject truncation."""
+        suffix = f' - #{issue["task_id"]}'
+        return next((t for t in self.zulip_topics()
+                     if t['name'].endswith(suffix) and
+                     (resolved is None or
+                      t['name'].startswith(RESOLVED_TOPIC_PREFIX) == resolved)), None)
 
     def zulip_topic_names(self, unresolved=True, resolved=True) -> Set[str]:
         """Returns all topic names in self.stream
@@ -605,6 +613,9 @@ class Publisher:
 
     def _rename_topic(self, topic, new_topic):
         cached_topic = self.zulip_topic(topic)
+        if cached_topic is None:
+            log.warning(f'Cannot rename missing topic: {topic}')
+            return False
         res = self.zulip.update_message({
             'message_id': cached_topic['max_id'],
             'topic': new_topic,
@@ -615,26 +626,27 @@ class Publisher:
         if res['result'] == 'success':
             self.zulip_topics().remove(cached_topic)
             self._remember_zulip_topic(new_topic, cached_topic['max_id'])
-        log.info(f'moved topic: {topic} -> {new_topic}\n{res}')
+            log.info(f'moved topic: {topic} -> {new_topic}\n{res}')
+            return True
+        log.warning(f'Failed moving topic: {topic} -> {new_topic}\n{res}')
+        return False
 
     def rename_legacy_topic(self, issue):
         topic_legacy, resolved_topic_legacy = format_topic_legacy(issue)
         topic, resolved_topic = format_topic(issue)
 
         if topic_legacy in self.zulip_topic_names(resolved=False):
-            self._rename_topic(topic_legacy, topic)
+            return self._rename_topic(topic_legacy, topic)
         elif resolved_topic_legacy in self.zulip_topic_names(unresolved=False):
-            self._rename_topic(resolved_topic_legacy, resolved_topic)
+            return self._rename_topic(resolved_topic_legacy, resolved_topic)
+        return True
 
     def topic_resolution(self, issue):
-        topic, resolved_topic = format_topic(issue)
-
-        if issue['status_name'] in CLOSED_STATES:
-            if topic := next((t for t in self.zulip_topic_names(resolved=False) if topic.startswith(t.rstrip('.'))), None):
-                self._rename_topic(topic, resolved_topic)
-        else:
-            if resolved_topic := next((t for t in self.zulip_topic_names(unresolved=False) if resolved_topic.startswith(t.rstrip('.'))), None):
-                self._rename_topic(resolved_topic, topic)
+        resolved = issue['status_name'] in CLOSED_STATES
+        topic = self._zulip_issue_topic(issue, resolved=not resolved)
+        if topic is not None:
+            return self._rename_topic(topic['name'], format_topic(issue)[resolved])
+        return True
 
     def edit_issue(self, issue, ticket):
         """
@@ -644,16 +656,13 @@ class Publisher:
         new_subject = ticket.subject
         new_description = getattr(ticket, 'description', '')
 
-        def _update_title(_issue):
-            title, title_res = format_topic(_issue)
-            resolved = issue['status_name'] in CLOSED_STATES
-            topic = next((t for t in self.zulip_topic_names(resolved=resolved) if title.startswith(t.rstrip('.'))))
-
-            new_title, new_title_res = format_topic({'subject': new_subject, 'task_id': _issue['task_id']})
-            self._rename_topic(topic, new_title if not resolved else new_title_res)
-
         if new_subject != subject:
-            _update_title(issue)
+            topic = self._zulip_issue_topic(issue)
+            if topic is not None:
+                resolved = topic['name'].startswith(RESOLVED_TOPIC_PREFIX)
+                new_topic = format_topic({'subject': new_subject, 'task_id': issue['task_id']})[resolved]
+                if not self._rename_topic(topic['name'], new_topic):
+                    return
             issue['subject'] = new_subject
             with self.lock:
                 self.issues.update(issue, ['task_id'])
